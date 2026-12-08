@@ -299,6 +299,11 @@
             text-decoration: none;
         }
 
+        .download-link + .download-link {
+            display: block;
+            margin-top: 8px;
+        }
+
         .download-link:hover {
             text-decoration: underline;
         }
@@ -381,6 +386,15 @@
                         </select>
                     </div>
 
+                    <div class="field">
+                        <label for="provider">AI model</label>
+                        <select id="provider" name="provider" required>
+                            {% for key, name in providers.items() %}
+                            <option value="{{ key }}" {% if key == default_provider %}selected{% endif %}>{{ name }}{% if key == "claude" %} (recommended){% endif %}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+
                     <div class="file-grid">
                         {% for index in range(1, 4) %}
                         <div class="file-row">
@@ -450,6 +464,10 @@
                         <span class="stat-value" id="job-input-language">{{ active_job.input_language }}</span>
                     </div>
                     <div class="stat">
+                        <span class="stat-label">AI model</span>
+                        <span class="stat-value" id="job-provider">{{ active_job.provider_name }}</span>
+                    </div>
+                    <div class="stat">
                         <span class="stat-label">Current state</span>
                         <span class="stat-value" id="job-state">{{ active_job.status|capitalize }}</span>
                     </div>
@@ -490,6 +508,9 @@
                         </div>
                         {% if file_job.download_name %}
                         <a class="download-link" href="{{ url_for('download_file', filename=file_job.download_name) }}">Download {{ file_job.output_file_name }}</a>
+                        {% endif %}
+                        {% if file_job.review_name %}
+                        <a class="download-link" href="{{ url_for('download_file', filename=file_job.review_name) }}">Download lines to check ({{ file_job.review_name }})</a>
                         {% endif %}
                     </div>
                     {% endfor %}
@@ -575,6 +596,9 @@
                     const downloadLink = fileJob.download_url
                         ? `<a class="download-link" href="${escapeHtml(fileJob.download_url)}">Download ${escapeHtml(fileJob.output_file_name || fileJob.requested_output_file_name)}</a>`
                         : "";
+                    const reviewLink = fileJob.review_url
+                        ? `<a class="download-link" href="${escapeHtml(fileJob.review_url)}">Download lines to check (${escapeHtml(fileJob.review_name)})</a>`
+                        : "";
 
                     return `
                         <div class="result-item">
@@ -584,6 +608,7 @@
                                 <span>Status: ${escapeHtml(fileJob.status.charAt(0).toUpperCase() + fileJob.status.slice(1))}</span>
                             </div>
                             ${downloadLink}
+                            ${reviewLink}
                         </div>
                     `;
                 }).join("");

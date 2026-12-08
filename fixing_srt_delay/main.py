@@ -5,6 +5,7 @@ import json
 
 import os
 import time
+import unicodedata
 from pathlib import Path
 from google import genai
 from google.genai import types
@@ -102,52 +103,131 @@ def dataframe_batch_to_json(batch_df):
     )
 
     return json_string
-# %% gemini stuff
+# %% model providers (Claude or Gemini) and the shared prompt
+PROVIDERS = {
+    "claude": "Claude",
+    "gemini": "Gemini",
+}
+DEFAULT_PROVIDER = "claude"
+CLAUDE_MODEL_NAME = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "medium")   # low / medium / high
+CLAUDE_MAX_TOKENS = 32000
+API_ATTEMPTS = 2   # a failed or unreadable API response is retried once
+
+# Native script of each input language, with its Unicode ranges. Used both in the
+# prompt and to catch output written in the wrong script (the "mixed languages" problem).
+LANGUAGE_SCRIPTS = {
+    "Hindi": ("Devanagari", [(0x0900, 0x097F), (0xA8E0, 0xA8FF)]),
+    "Marathi": ("Devanagari", [(0x0900, 0x097F), (0xA8E0, 0xA8FF)]),
+    "Bengali": ("Bengali", [(0x0980, 0x09FF)]),
+    "Telugu": ("Telugu", [(0x0C00, 0x0C7F)]),
+    "Tamil": ("Tamil", [(0x0B80, 0x0BFF)]),
+    "Urdu": ("Urdu (Perso-Arabic)", [(0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF),
+                                     (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)]),
+    "Gujarati": ("Gujarati", [(0x0A80, 0x0AFF)]),
+    "Kannada": ("Kannada", [(0x0C80, 0x0CFF)]),
+    "Malayalam": ("Malayalam", [(0x0D00, 0x0D7F)]),
+    "Odia (Oriya)": ("Odia", [(0x0B00, 0x0B7F)]),
+}
+
+
 def build_transliteration_prompt(input_language):
     """
-    Builds the instruction prompt for Gemini."""
+    Builds the instruction prompt. The same prompt is sent to Claude and Gemini.
+    """
 
+    script_name = LANGUAGE_SCRIPTS.get(input_language, (input_language, []))[0]
 
     prompt = f"""
-                You are given a JSON array containing subtitle dialogue from an SRT file.
+You convert subtitle dialogue from Romanized {input_language} into native {input_language} script ({script_name}).
 
-                Each object contains:
-                - "index"
-                - "dialogue"
+You are given a JSON array of subtitle lines from an SRT file. Each object has:
+- "index": the subtitle number
+- "dialogue": the subtitle text, typed in informal Romanized {input_language}
 
-                The dialogue is written in Romanized {input_language}.
+How to convert:
+- Convert in context, not with a fixed letter-by-letter mapping. Subtitle romanization is informal: vowel length, retroflex consonants (t/ṭ, d/ḍ, n/ṇ, l/ḷ) and doubled consonants are often unmarked or spelled inconsistently. For example, "nenu", "nēnu" and "neenu" can all be the same word. Work out the intended word from the sentence and the neighbouring lines, then write it the way a native {input_language} writer would spell it.
+- If a line uses a formal romanization scheme (ISO 15919, IAST or ITRANS, for example with diacritics like ā, ṭ, ṇ), follow that scheme exactly instead of guessing.
+- English words must also be written in {script_name} script, the way {input_language} speakers say them. For example, "Sorry", "Thank you", "OK" and "Please" are written phonetically in {script_name}, not left in English letters.
+- Transliterate, never translate: keep the same words, only change the script. Do not add, remove, shorten, merge or reorder words.
+- Text that is already in {script_name} script (for example speaker labels in brackets) stays exactly as it is.
+- The output may contain only {script_name} script, digits, punctuation and spaces. Never write any part of a line in another language's script: no Latin, and no Devanagari, Tamil, Kannada, Bengali or any other script that is not {script_name}.
 
-                Your task is to transliterate the dialogue into native {input_language} script.
+Keep exactly as they are:
+- "XXX", wherever it appears, alone or inside a line.
+- "<n>" markers, in the same positions (they are line breaks inside one subtitle).
+- Punctuation, ellipses and brackets.
 
-                Rules:
-                1. Preserve the exact JSON structure.
-                2. Preserve the exact "index" value.
-                3. Return ONE output object for every input object.
-                4. Do not reorder rows.
-                5. Do not omit any rows.
-                6. Do not add explanations or commentary.
-                7. Do not wrap the output in markdown.
-                8. Output STRICT VALID JSON ONLY.
+SDH lines: if the dialogue starts with "SDH", keep the word "SDH" in English and translate the bracketed English description into {input_language}, written in {script_name} script.
 
-                For each object:
-                - Keep the original "dialogue" unchanged.
-                - Add a new field called "translit_dialogue".
+Uncertain words: if a word could reasonably be read more than one way and the context does not settle it, choose the reading that best fits the dialogue and list it under "uncertain", so a reviewer can check it against the audio. Use an empty list when you are confident.
 
-                Special Rules:
-                - Preserve any "<n>" characters exactly as they appear.
-                - If you encounter "XXX", preserve it exactly.
-                - Do not remove words or shorten sentences.
-                - Maintain the intended meaning and tone of the dialogue.
-                - Do not include reference links.
-
-                SDH Rule:
-                If dialogue starts with "SDH":
-                - Translate the bracketed English text into {input_language}.
-                - Keep the text "SDH" itself in English.
-
-                Return only a JSON array.
-                """
+Output STRICT VALID JSON ONLY: no markdown, no code fences, no commentary. Return a JSON array with exactly one object for every input object, in the same order, with the same "index" values. Each object must have exactly these keys:
+{{"index": <same index as the input>, "translit_dialogue": "<the line in {script_name} script>", "uncertain": [{{"word": "<romanized word>", "chosen": "<what you wrote>", "alternatives": ["<other possible spelling>"]}}]}}
+"""
     return prompt.strip()
+
+
+def build_full_prompt(batch_json, input_language):
+    return f"""{build_transliteration_prompt(input_language)}
+
+Here is the input JSON array:
+{batch_json}"""
+
+
+def parse_json_array(response_text):
+    """
+    Parse the model's reply as JSON. Tolerates a stray markdown fence or text
+    around the array, which models occasionally add despite the instructions.
+    """
+
+    text = (response_text or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:]
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("["), text.rfind("]")
+        if start != -1 and end > start:
+            return json.loads(text[start:end + 1])
+        raise
+
+
+def create_client(provider):
+    if provider == "claude":
+        required = ["ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
+                    "ANTHROPIC_SERVICE_ACCOUNT_ID"]
+        missing = [name for name in required if not os.environ.get(name)]
+        if missing:
+            raise ValueError(f"Missing environment variables for Claude: {', '.join(missing)}")
+
+        import anthropic
+        import google.auth.transport.requests
+        import google.oauth2.id_token
+        from anthropic import WorkloadIdentityCredentials
+
+        def fetch_google_identity_token():
+            # Google-signed token for the VM's service account (only works on the GCP VM)
+            return google.oauth2.id_token.fetch_id_token(
+                google.auth.transport.requests.Request(), "https://api.anthropic.com")
+
+        return anthropic.Anthropic(
+            credentials=WorkloadIdentityCredentials(
+                identity_token_provider=fetch_google_identity_token,
+                federation_rule_id=os.environ["ANTHROPIC_FEDERATION_RULE_ID"],
+                organization_id=os.environ["ANTHROPIC_ORGANIZATION_ID"],
+                service_account_id=os.environ["ANTHROPIC_SERVICE_ACCOUNT_ID"],
+                workspace_id=os.environ.get("ANTHROPIC_WORKSPACE_ID"),
+            ),
+        )
+
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY environment variable is not set.")
+    return genai.Client(api_key=api_key)
+
 
 def call_gemini_for_batch(
             client,
@@ -158,32 +238,100 @@ def call_gemini_for_batch(
     Sends one JSON batch to Gemini and returns parsed JSON output.
     """
 
-    prompt = build_transliteration_prompt(input_language)
-
-    full_prompt = f"""
-                    {prompt}
-
-                    Here is the input JSON array:
-                    {batch_json}
-                    """
-
     response = client.models.generate_content(
         model=model_name,
-        contents=full_prompt,
+        contents=build_full_prompt(batch_json, input_language),
         config=types.GenerateContentConfig(
             temperature=0,
             response_mime_type="application/json"
         )
     )
 
-    response_text = response.text.strip()
+    return parse_json_array(response.text)
 
-    return json.loads(response_text)
+
+def call_claude_for_batch(client, batch_json, input_language, model_name=None):
+    """
+    Sends one JSON batch to Claude and returns parsed JSON output.
+    Streams the reply so long batches don't hit the SDK's request timeout.
+    """
+
+    with client.messages.stream(
+        model=model_name or CLAUDE_MODEL_NAME,
+        max_tokens=CLAUDE_MAX_TOKENS,
+        messages=[{"role": "user", "content": build_full_prompt(batch_json, input_language)}],
+        extra_body={"output_config": {"effort": CLAUDE_EFFORT}},
+    ) as stream:
+        message = stream.get_final_message()
+
+    if message.stop_reason == "max_tokens":
+        raise ValueError("Claude's reply was cut off (too long). Try a smaller batch size.")
+
+    text = "".join(block.text for block in message.content if block.type == "text")
+    return parse_json_array(text)
+
+
+def call_model_for_batch(provider, client, batch_json, input_language):
+    """
+    Call the selected provider, retrying once if the call fails or the reply
+    is not valid JSON.
+    """
+
+    call = call_claude_for_batch if provider == "claude" else call_gemini_for_batch
+    for attempt in range(1, API_ATTEMPTS + 1):
+        try:
+            return call(client=client, batch_json=batch_json, input_language=input_language)
+        except Exception as exc:
+            if attempt == API_ATTEMPTS:
+                raise RuntimeError(f"{PROVIDERS[provider]} request failed: {exc}") from exc
+            print(f"{PROVIDERS[provider]} request failed ({exc}); retrying.")
+            time.sleep(5)
+
+
+def foreign_characters(text, input_language):
+    """
+    Letters in `text` that are not in the language's native script, ignoring
+    the parts that are meant to stay as they are (XXX, SDH, <n>).
+    """
+
+    ranges = LANGUAGE_SCRIPTS.get(input_language, (None, []))[1]
+    if not ranges:
+        return ""
+    text = str(text).replace("<n>", " ").replace("XXX", " ")
+    if text.lstrip().startswith("SDH"):
+        text = text.lstrip()[3:]
+    found = []
+    for char in text:
+        if not unicodedata.category(char)[0] in ("L", "M"):
+            continue   # digits, punctuation, spaces, joiners
+        if any(low <= ord(char) <= high for low, high in ranges):
+            continue
+        if char not in found:
+            found.append(char)
+    return "".join(found)
+
+
+def find_problem_rows(batch_df, rows_by_index, input_language):
+    """
+    Rows the model left out, or wrote partly in another script.
+    Returns {index: reason}.
+    """
+
+    problems = {}
+    for index in batch_df["index"]:
+        row = rows_by_index.get(int(index))
+        if row is None:
+            problems[int(index)] = "missing from the model's reply"
+            continue
+        stray = foreign_characters(row.get("translit_dialogue", ""), input_language)
+        if stray:
+            problems[int(index)] = f"contains characters from another script: {stray}"
+    return problems
 
 
 def normalize_batch_result(batch_result, batch_num):
     """
-    Validate Gemini output for one batch and normalize it to a list of dicts.
+    Validate model output for one batch and normalize it to a list of dicts.
     """
 
     if isinstance(batch_result, dict):
@@ -207,6 +355,14 @@ def normalize_batch_result(batch_result, batch_num):
                 f"Batch {batch_num}, row {row_num} is missing required keys. "
                 f"Found keys: {sorted(row.keys())}"
             )
+
+        try:
+            row["index"] = int(row["index"])
+        except (TypeError, ValueError):
+            raise ValueError(f"Batch {batch_num}, row {row_num} has an invalid index: {row['index']!r}")
+
+        if not isinstance(row.get("uncertain"), list):
+            row["uncertain"] = []
 
         normalized_rows.append(row)
 
@@ -238,73 +394,134 @@ def get_output_file_name(file_path, requested_name=None):
 
 #running transliteration for each 50 row batch in an episode dialogue SRT file
 #%%
-def main(file_path,input_language,batch_size=BATCH_SIZE, progress_callback=None):
+def main(file_path, input_language, batch_size=BATCH_SIZE, progress_callback=None,
+         provider=DEFAULT_PROVIDER):
+
+    if provider not in PROVIDERS:
+        raise ValueError(f"Unknown provider: {provider}")
+    provider_name = PROVIDERS[provider]
 
     #converts srt file to dataframe, trims dataframe
     df = srt_to_dataframe(file_path)
     #trims to only index and dialogue columns
     trimmed_df = trim_df(df)
 
-    #connects to gemini client and passes API key 
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY environment variable is not set.")
-
-    client = genai.Client(api_key=api_key)
+    #connects to the selected model (API key from .env)
+    client = create_client(provider)
 
     #splits dataframe into batches of 50 rows
     batch_list = split_dataframe_into_batches(trimmed_df, batch_size=batch_size)
     total_batches = len(batch_list)
 
     all_results = []
+    review_problems = {}    # index -> reason the line needs checking
+    review_uncertain = []   # (index, word, chosen, alternatives)
 
-    #iterates thru each batch, sends to gemini 
+    #iterates thru each batch, sends to the model
     for batch_num, batch_df in enumerate(batch_list):
-        batch_message = f"Processing batch {batch_num + 1} of {total_batches}"
+        batch_message = f"Processing batch {batch_num + 1} of {total_batches} with {provider_name}"
         print(batch_message)
         emit_progress(progress_callback, batch_num, total_batches, batch_message)
 
-        batch_json = dataframe_batch_to_json(batch_df)
+        batch_result = call_model_for_batch(
+            provider, client, dataframe_batch_to_json(batch_df), input_language)
+        rows_by_index = {
+            row["index"]: row
+            for row in normalize_batch_result(batch_result=batch_result, batch_num=batch_num + 1)
+        }
 
-        #gemini prompt written inside call_gemini_for_batch()
-        batch_result = call_gemini_for_batch(
-            client = client,
-            batch_json = batch_json,
-            input_language=input_language)
-        
-        response_message = f"Gemini batch {batch_num + 1} response received."
+        # Lines that came back missing or in the wrong script are sent once more on their own.
+        problems = find_problem_rows(batch_df, rows_by_index, input_language)
+        if problems:
+            retry_message = (f"{provider_name} batch {batch_num + 1}: {len(problems)} line(s) "
+                             f"missing or in the wrong script, retrying them.")
+            print(retry_message)
+            emit_progress(progress_callback, batch_num, total_batches, retry_message)
+            retry_df = batch_df[batch_df["index"].isin(problems)]
+            try:
+                retry_result = call_model_for_batch(
+                    provider, client, dataframe_batch_to_json(retry_df), input_language)
+                for row in normalize_batch_result(retry_result, batch_num + 1):
+                    if row["index"] in problems and not foreign_characters(
+                            row["translit_dialogue"], input_language):
+                        rows_by_index[row["index"]] = row
+            except Exception as exc:
+                print(f"Retry failed: {exc}")
+            problems = find_problem_rows(batch_df, rows_by_index, input_language)
+
+        review_problems.update(problems)
+        for index in batch_df["index"]:
+            row = rows_by_index.get(int(index))
+            if row is None:
+                continue
+            all_results.append({"index": row["index"], "translit_dialogue": row["translit_dialogue"]})
+            for item in row.get("uncertain") or []:
+                if isinstance(item, dict) and item.get("word"):
+                    review_uncertain.append((row["index"], item.get("word", ""), item.get("chosen", ""),
+                                             item.get("alternatives") or []))
+
+        response_message = f"{provider_name} batch {batch_num + 1} response received."
         print(response_message)
-
-        normalized_batch_result = normalize_batch_result(batch_result=batch_result,batch_num=batch_num + 1)
-
-        all_results.extend(normalized_batch_result)
         emit_progress(progress_callback, batch_num + 1, total_batches, response_message)
 
         time.sleep(1) #sleep 1 second between each batch
-        
 
-    #gemini output is a list of dictionaries
-    gemini_output_df = pd.DataFrame(all_results)
+    #model output is a list of dictionaries
+    gemini_output_df = pd.DataFrame(all_results, columns=["index", "translit_dialogue"])
 
-    #merges gemini output with original dataframe
+    #merges model output with original dataframe (missing lines keep their romanized text)
     final_df = df.merge(gemini_output_df[["index", "translit_dialogue"]],on="index",how="left")
 
     emit_progress(progress_callback, total_batches, total_batches, "Merging batch results.")
 
-    return gemini_output_df, final_df
+    review = {"problems": review_problems, "uncertain": review_uncertain, "provider": provider_name}
+    return gemini_output_df, final_df, review
+
+
+def write_review_notes(review, final_df, review_path):
+    """
+    Plain-text list of lines to check against the audio. Returns the path, or
+    None when there is nothing to check.
+    """
+
+    if not review["problems"] and not review["uncertain"]:
+        return None
+
+    dialogue = dict(zip(final_df["index"], final_df["dialogue"]))
+    lines = [f"Lines to check ({review['provider']}).", ""]
+
+    if review["problems"]:
+        lines.append("NEEDS FIXING: the model left these lines out or used the wrong script.")
+        lines.append("Lines it left out are kept in Roman script in the SRT.")
+        for index in sorted(review["problems"]):
+            lines.append(f"  #{index}: {review['problems'][index]}")
+            lines.append(f"      original: {str(dialogue.get(index, '')).replace('<n>', ' / ')}")
+        lines.append("")
+
+    if review["uncertain"]:
+        lines.append("UNSURE: words that could be read more than one way. Check them against the audio.")
+        for index, word, chosen, alternatives in review["uncertain"]:
+            other = ", ".join(str(a) for a in alternatives)
+            lines.append(f"  #{index}: {word} -> {chosen}" + (f"  (or: {other})" if other else ""))
+
+    Path(review_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return Path(review_path)
 
 
 def process_srt_file(file_path, input_language,
-            batch_size=BATCH_SIZE, output_file_name=None, output_dir="output", progress_callback=None):
+            batch_size=BATCH_SIZE, output_file_name=None, output_dir="output", progress_callback=None,
+            provider=DEFAULT_PROVIDER):
     """
     Run transliteration for an SRT file and write the processed SRT to disk.
+    Returns (output_path, review_path); review_path is None when nothing needs checking.
     """
 
-    _, final_df = main(
+    _, final_df, review = main(
         file_path=file_path,
         input_language=input_language,
         batch_size=batch_size,
-        progress_callback=progress_callback)
+        progress_callback=progress_callback,
+        provider=provider)
 
     output_dir_path = Path(output_dir)
     output_dir_path.mkdir(parents=True, exist_ok=True)
@@ -316,9 +533,17 @@ def process_srt_file(file_path, input_language,
     output_path = output_dir_path / output_filename
 
     dataframe_to_srt(final_df, output_path)
+
+    review_path = write_review_notes(
+        review, final_df, output_dir_path / f"{Path(output_filename).stem}_review.txt")
+    if review_path:
+        emit_progress(progress_callback, 1, 1,
+                      f"{len(review['problems'])} line(s) need fixing, {len(review['uncertain'])} "
+                      f"word(s) unsure: see {review_path.name}")
     emit_progress(progress_callback, 1, 1, f"Output ready: {output_filename}")
 
-    return output_path
+    return output_path, review_path
+
 # %% converting final df back to srt file
 
 def dataframe_to_srt(final_df, output_path):

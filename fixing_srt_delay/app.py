@@ -6,7 +6,7 @@ from uuid import uuid4
 from flask import Flask, jsonify, render_template, request, send_file, send_from_directory, url_for
 from werkzeug.utils import secure_filename
 
-from main import get_output_file_name, process_srt_file
+from main import DEFAULT_PROVIDER, PROVIDERS, get_output_file_name, process_srt_file
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -25,7 +25,7 @@ SUPPORTED_INPUT_LANGUAGES = [
     "Malayalam",
     "Odia (Oriya)",
 ]
-
+PROVIDER_API_KEYS = {"claude": "ANTHROPIC_FEDERATION_RULE_ID", "gemini": "GEMINI_API_KEY"}
 
 def load_local_env(env_path):
     if not env_path.exists():
@@ -59,12 +59,14 @@ def allowed_file(filename):
     return Path(filename).suffix.lower() in ALLOWED_EXTENSIONS
 
 
-def create_job(files, input_language, batch_size):
+def create_job(files, input_language, batch_size, provider):
     job_id = uuid4().hex
     job = {
         "id": job_id,
         "title": f"{len(files)} file{'s' if len(files) != 1 else ''} queued",
         "input_language": input_language,
+        "provider": provider,
+        "provider_name": PROVIDERS[provider],
         "files": files,
         "current_file_number": 0,
         "total_files": len(files),
@@ -152,13 +154,14 @@ def run_job(job_id):
                         return
                     update_job_progress(live_job, progress_payload)
 
-            output_path = process_srt_file(
+            output_path, review_path = process_srt_file(
                 file_path=file_job["upload_path"],
                 input_language=job["input_language"],
                 batch_size=job["batch_size"],
                 output_file_name=file_job["requested_output_file_name"],
                 output_dir=OUTPUT_DIR,
                 progress_callback=progress_callback,
+                provider=job["provider"],
             )
 
             with jobs_lock:
@@ -169,6 +172,7 @@ def run_job(job_id):
                 file_job["status"] = "completed"
                 file_job["output_file_name"] = output_path.name
                 file_job["download_name"] = output_path.name
+                file_job["review_name"] = review_path.name if review_path else None
                 live_job["current_output_file_name"] = output_path.name
                 live_job["progress"] = int((file_index / total_files) * 100)
                 completion_message = f"Completed file {file_index} of {total_files}: {output_path.name}"
@@ -212,6 +216,8 @@ def index():
         "index.html",
         active_job=active_job,
         input_languages=SUPPORTED_INPUT_LANGUAGES,
+        providers=PROVIDERS,
+        default_provider=DEFAULT_PROVIDER,
     )
 
 
@@ -223,6 +229,7 @@ def asset(filename):
 @app.route("/process", methods=["POST"])
 def process():
     input_language = request.form.get("input_language", "").strip()
+    provider = request.form.get("provider", DEFAULT_PROVIDER).strip().lower()
     batch_size_raw = request.form.get("batch_size", "").strip()
     pending_files = []
 
@@ -240,6 +247,8 @@ def process():
                 active_job=None,
                 form_error=f"File {index} must be an .srt file.",
                 input_languages=SUPPORTED_INPUT_LANGUAGES,
+                providers=PROVIDERS,
+                default_provider=DEFAULT_PROVIDER,
             ), 400
 
         pending_files.append(
@@ -254,6 +263,8 @@ def process():
             active_job=None,
             form_error="Please upload at least one SRT file.",
             input_languages=SUPPORTED_INPUT_LANGUAGES,
+            providers=PROVIDERS,
+            default_provider=DEFAULT_PROVIDER,
         ), 400
 
     if not input_language:
@@ -262,6 +273,8 @@ def process():
             active_job=None,
             form_error="Please select the input language.",
             input_languages=SUPPORTED_INPUT_LANGUAGES,
+            providers=PROVIDERS,
+            default_provider=DEFAULT_PROVIDER,
         ), 400
 
     if input_language not in SUPPORTED_INPUT_LANGUAGES:
@@ -270,6 +283,29 @@ def process():
             active_job=None,
             form_error="Please select a valid input language.",
             input_languages=SUPPORTED_INPUT_LANGUAGES,
+            providers=PROVIDERS,
+            default_provider=DEFAULT_PROVIDER,
+        ), 400
+
+    if provider not in PROVIDERS:
+        return render_template(
+            "index.html",
+            active_job=None,
+            form_error="Please choose Claude or Gemini.",
+            input_languages=SUPPORTED_INPUT_LANGUAGES,
+            providers=PROVIDERS,
+            default_provider=DEFAULT_PROVIDER,
+        ), 400
+
+    if not os.environ.get(PROVIDER_API_KEYS[provider]):
+        return render_template(
+            "index.html",
+            active_job=None,
+            form_error=f"{PROVIDERS[provider]} is not set up on this server yet "
+                       f"({PROVIDER_API_KEYS[provider]} is missing). Choose the other model.",
+            input_languages=SUPPORTED_INPUT_LANGUAGES,
+            providers=PROVIDERS,
+            default_provider=DEFAULT_PROVIDER,
         ), 400
 
     if not batch_size_raw:
@@ -278,6 +314,8 @@ def process():
             active_job=None,
             form_error="Please enter a batch size between 1 and 100.",
             input_languages=SUPPORTED_INPUT_LANGUAGES,
+            providers=PROVIDERS,
+            default_provider=DEFAULT_PROVIDER,
         ), 400
 
     try:
@@ -288,6 +326,8 @@ def process():
             active_job=None,
             form_error="Batch size must be a whole number between 1 and 100.",
             input_languages=SUPPORTED_INPUT_LANGUAGES,
+            providers=PROVIDERS,
+            default_provider=DEFAULT_PROVIDER,
         ), 400
 
     if batch_size < 1 or batch_size > 100:
@@ -296,6 +336,8 @@ def process():
             active_job=None,
             form_error="Batch size must be between 1 and 100.",
             input_languages=SUPPORTED_INPUT_LANGUAGES,
+            providers=PROVIDERS,
+            default_provider=DEFAULT_PROVIDER,
         ), 400
 
     file_entries = []
@@ -313,6 +355,7 @@ def process():
                 "status": "queued",
                 "output_file_name": "",
                 "download_name": None,
+                "review_name": None,
             }
         )
 
@@ -320,6 +363,7 @@ def process():
         files=file_entries,
         input_language=input_language,
         batch_size=batch_size,
+        provider=provider,
     )
 
     worker = threading.Thread(target=run_job, args=(job["id"],), daemon=True)
@@ -330,6 +374,8 @@ def process():
         active_job=job,
         started=True,
         input_languages=SUPPORTED_INPUT_LANGUAGES,
+        providers=PROVIDERS,
+        default_provider=DEFAULT_PROVIDER,
     )
 
 
@@ -352,6 +398,7 @@ def status(job_id):
         "logs": job["logs"],
         "error": job["error"],
         "input_language": job["input_language"],
+        "provider_name": job["provider_name"],
         "files": [
             {
                 "filename": file_job["filename"],
@@ -361,6 +408,12 @@ def status(job_id):
                 "download_url": (
                     url_for("download_file", filename=file_job["download_name"])
                     if file_job["download_name"]
+                    else None
+                ),
+                "review_name": file_job.get("review_name"),
+                "review_url": (
+                    url_for("download_file", filename=file_job["review_name"])
+                    if file_job.get("review_name")
                     else None
                 ),
             }
