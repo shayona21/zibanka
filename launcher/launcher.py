@@ -46,7 +46,7 @@ TOOLS = (
     {
         "name": "Subtitle Translation (Without Context)",
         "description": "Translate subtitle text directly when supporting context is unavailable.",
-        "url": "/german/",
+        "url": "/translation-without-context/",
         "category": "Translation",
         "icon": "subtitles",
     },
